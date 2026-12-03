@@ -1,0 +1,794 @@
+# =====================================================================
+#  Scipla3D — control server configuration
+# =====================================================================
+#  Copy this file to `config.toml` and fill in the real values:
+#      cp config.example.toml config.toml && chmod 600 config.toml
+#
+#  `config.toml` holds secrets and is git-ignored. This example file is
+#  the documentation — keep it in sync when you add a setting.
+#
+#  Config path override: SCIPLA3D_CONFIG=/etc/scipla3d/config.toml
+#  A few settings can also be overridden by environment variables; each
+#  one is noted below.
+# =====================================================================
+
+
+# ---------------------------------------------------------------------
+# [server] — HTTP listener
+# ---------------------------------------------------------------------
+# The system has two tiers, matching 導入方針 §2.1:
+#
+#   web server      nginx — serves the frontend, proxies /api and /ws to
+#                   the control server. It runs on the Azure box
+#                   (print tier), and reaches this program NOT by an
+#                   address but through the reverse SSH tunnel the Pi
+#                   dials out and holds open: the control server appears
+#                   on Azure's own loopback at 127.0.0.1:3000.
+#                   Config: deploy/nginx/, deploy/scipla3d-tunnel.service
+#
+#   control server  this program, port 3000 — the API, the telemetry
+#                   socket, the database and the printer links.
+#
+# So `bind` is loopback and STAYS loopback. Because the web tier reaches
+# this program down the tunnel from Azure's side, there is nothing to
+# gain by binding wider — and 0.0.0.0 would publish the fleet to the
+# campus network for nothing. No fixed campus address is needed and no
+# inbound firewall rule is needed (補足資料 items 2 and 4 are moot).
+# ---------------------------------------------------------------------
+[server]
+bind = "127.0.0.1"        # env: SCIPLA3D_BIND  — leave as loopback
+port = 3000               # env: SCIPLA3D_PORT
+
+# Where a browser reaches this system from outside.
+#
+# Not this process's own address: it binds loopback and is reached down
+# a reverse tunnel, so it cannot work out its public name from a socket.
+# The site link at the foot of every notification e-mail uses it.
+public_url = "https://print.example.ac.jp"
+
+# Directory containing index.html / admin.html / css / js.
+#
+# In production nginx serves these directly and this setting is unused.
+# It stays because it makes `cargo run` a complete, working system with
+# no web server to set up — open http://localhost:3000/ and everything
+# is there.
+static_dir = "../html"
+
+
+# ---------------------------------------------------------------------
+# [database] — PostgreSQL
+# ---------------------------------------------------------------------
+# Schema migrations in `migrations/` are applied automatically on start,
+# so a fresh database needs no manual SQL.
+#
+# Special characters in the password MUST be percent-encoded:
+#     #  ->  %23      @  ->  %40      /  ->  %2F      :  ->  %3A
+# ---------------------------------------------------------------------
+[database]
+# env: DATABASE_URL  (overrides this value)
+url = "postgres://scipla3d@localhost/scipla3d?host=/var/run/postgresql"
+
+# TCP form, if the database is not on this machine:
+# url = "postgres://scipla3d:CHANGE_ME@localhost/scipla3d"
+
+max_connections = 5
+
+
+# ---------------------------------------------------------------------
+# [auth] — who the caller is, and what they may do
+# ---------------------------------------------------------------------
+# 導入方針 4.2 / 7.1: the identity provider only proves WHO you are.
+# Deciding WHAT you may do is this application's job. So authentication
+# is pluggable and authorisation always happens here.
+#
+#   mode = "proxy"   Behind the Entra ID authentication proxy. <- THE
+#                    LIVE SETTING. Identity is the Microsoft-signed
+#                    id_token the proxy forwards, and nothing else;
+#                    callers are recorded by their Entra object id and
+#                    shown by name. Spelled "header" in older files,
+#                    from when the X-Forwarded-* headers were the
+#                    identity; that spelling still loads.
+#                    See docs/ENTRA-MIGRATION.md.
+#
+#   mode = "none"    No authentication at all. Everyone is treated as an
+#                    administrator and identified as auth.dev_identity.
+#                    Local development only. See the warning below.
+#
+# SECURITY, mode = "none": anyone who can reach this port can approve
+# reservations and operate the printers, and there is no longer a
+# password anywhere in front of it to soften that — the interim Basic
+# login was deleted at the Entra ID cutover. It is safe only on a bench
+# machine nothing else can reach. In production the server binds
+# 127.0.0.1 and is reached through the Pi's reverse tunnel, so the port
+# is not exposed at all; do not let "none" and a wider `bind` meet.
+#
+# mode = "proxy" no longer believes anything it is told in a header. The
+# identity is a Microsoft signature, so reaching this port is not the
+# same as being able to name yourself. `trusted_proxies` and the campus
+# firewall are still worth having — they limit who may *ask* — but they
+# are no longer the thing standing between a stranger and an identity.
+# ---------------------------------------------------------------------
+[auth]
+# "proxy"  — identity comes from the Entra id_token the authentication
+#            proxy forwards. What production runs. ("header" is the same
+#            mode under its old name, and still parses.)
+# "none"   — no authentication; every caller is auth.dev_identity and an
+#            administrator. Local development only.
+#
+# There used to be a "basic" mode with shared accounts in this file. It
+# is gone: the Pi tier clears `Authorization` and the Azure tier forwards
+# only the Entra Bearer token, so a browser's Basic password never
+# reached the process — and a shared password in front of a per-person
+# identity is a credential worth passing around anyway.
+mode = "none"
+
+# Identity recorded for actions taken when mode = "none". Reservations
+# still store the student ID typed into the booking form; this is only
+# used for the operation log, so it is clear the entry predates real
+# authentication.
+dev_identity = "unauthenticated"
+
+# Who may approve/deny/void reservations, control printers, read the
+# master ledger and reach the settings page. Everyone else can browse and
+# request slots.
+#
+# E-mail addresses, and nothing else. Matched case-insensitively, because
+# addresses are, and nobody should lose the admin page over a capital
+# letter. Anything that is not an address — a student id, a display name,
+# the "*" wildcard that used to mean "everyone who signed in" — is
+# refused at startup with a message saying so, rather than sitting in the
+# file granting nothing or granting everything.
+#
+# Edit this by hand if you like, but the settings page is the intended
+# way: it writes this list back here, and it can also tell you which
+# entries have actually been *confirmed*.
+#
+# Confirmed how: everything stored about a person is an Entra object id
+# (`oid`) — reservations, files and the audit log all key off it, because
+# an address can change and an object id cannot. An address on this list
+# and an oid meet the first time that person signs in, and the pairing is
+# recorded in the `admin_links` table (migration 0008). Until then the
+# entry is "pending" on the settings page: it grants admin the moment its
+# owner arrives, nobody has yet. After that they are also recognised by
+# object id, which is what keeps an administrator working if their
+# address is changed in Entra.
+#
+# This list stays the authority either way. Take an address off it and
+# the rights go, recorded oid included.
+#
+# An empty list is refused by the settings page and warned about here: it
+# is not a smaller permission, it is a locked door — nobody can approve a
+# reservation and nobody can reach the page to put an address back.
+admins = [
+    # "someone@kuas.ac.jp",
+]
+
+# --- mode = "proxy" --------------------------------------------------
+# Peer addresses allowed to speak proxy mode, matched against the
+# socket's peer address. Empty list = allow any.
+#
+# On this deployment that address is **127.0.0.1**, not the Azure web
+# server's public one. The two tiers are joined by the Pi's reverse SSH
+# tunnel (-R 127.0.0.1:3000:127.0.0.1:3000), so the connection nginx
+# makes on Azure comes out of the ssh client on the Pi and arrives at the
+# control server from loopback. Putting the web server's public address here rejects every
+# request with 403 and looks like an authentication failure.
+#
+# Note what that means: loopback does not distinguish the tunnel from
+# anything else running on the Pi, so this list is a backstop, not the
+# control. Since identity is a Microsoft signature rather than a header,
+# the control is the signature itself — this list only limits *who may
+# ask*.
+trusted_proxies = [
+    "127.0.0.1",
+]
+
+# --- the signed token IS the identity --------------------------------
+# The auth proxy forwards the Entra `id_token` as `Authorization: Bearer
+# …`. The control server validates it — signature against the tenant's
+# JWKS, audience, issuer — and the caller is whoever those
+# Microsoft-signed claims say: the stable `oid` (stored on reservations
+# and in the audit log) and the display name.
+#
+# There is no other source. The `X-Forwarded-User` / `-Email` /
+# `-Preferred-Username` headers used to be one, with the token layered on
+# top; they are not read any more and the nginx tier in front blanks
+# them. Three settings went with them (`header_user`, `header_email`,
+# `header_username`, `header_identity`) and so did `validate_token`,
+# which is no longer optional — a request with no valid token is 401.
+#
+# Why: a header is a claim and a token is a proof. Under the old
+# arrangement anybody who could reach port 443 could set
+# `X-Forwarded-Email` and *be* that person, which is why the firewall
+# allow-list is three lines. It also meant one human had two identities —
+# an oid on the normal path, an e-mail address on the fallback — which is
+# a booking made under the wrong key waiting to happen.
+#
+# `exp` is intentionally not enforced — the proxy is the session
+# authority and refreshes tokens itself, so an authentic but slightly
+# stale token must still name the user rather than sign them out.
+#
+# The nginx tier in front must forward Authorization
+# (scipla3d-pass-identity.conf does; the Pi's strip snippet blanks it,
+# which is right — nothing authenticates in front of the Pi).
+
+# The tenant and app registration the proxy authenticates against. These
+# are not secrets — they appear in every authorize URL — but they must
+# match, or every token is rejected as wrong-audience/issuer.
+entra_tenant_id = ""
+entra_client_id = ""
+
+# Where to keep a copy of Microsoft's signing keys between runs.
+#
+# This is what makes "the token is the only identity" safe on a machine
+# that is expected to survive a power cut with nobody present. The keys
+# come over the internet; a Pi that finished booting before its uplink
+# was up would otherwise hold no key set at all and answer 503 to every
+# request until Microsoft became reachable. Entra signing keys live for
+# years and the next one is published long before it is used, so a copy
+# written last month is worth enormously more than an empty cache.
+#
+# Restored keys are usable but not treated as *current*: a token naming a
+# key that is not among them still sends the server to look for a newer
+# set. Written atomically (temp file + rename) after every successful
+# fetch, and every failure to read or write it is a shrug — the server
+# then simply asks Microsoft, the way it always did.
+#
+# Microsoft is asked at most once per minute and by at most one task at a
+# time, whatever the request rate; in the steady state it is asked once
+# per process lifetime. Set empty to keep nothing on disk.
+jwks_cache_path = "/var/lib/scipla3d/jwks.json"
+
+# Header the bearer token arrives in, and the clock-skew tolerance for
+# nbf in seconds. Defaults are almost always right.
+token_header      = "Authorization"
+token_leeway_secs = 120
+
+# ---------------------------------------------------------------------
+# [reservations] — booking rules
+# ---------------------------------------------------------------------
+[reservations]
+# Length of one booking slot, in hours. This is the fallback: a booking
+# that names a sliced file is sized from the slicer's own prediction
+# instead (see the leeway settings below).
+slot_hours = 2
+
+# Bounds on any slot, however long or short the print is. A job longer
+# than max_slot_hours is a conversation with the workshop rather than a
+# form submission, and the booking is also the window in which its owner
+# may drive the machine, so a very short one is not useful either.
+max_slot_hours = 24
+min_slot_minutes = 30
+
+# How much longer than the slicer's prediction a suggested slot runs, in
+# minutes. Flat — the same margin whatever the length of the print.
+#
+# It used to be a proportion of the print plus a flat part, which gave a
+# twelve-hour plate an hour and three quarters of slack it never needed
+# and a twenty-minute one three minutes it often did. What the margin
+# actually pays for is walking over, clearing the last plate, a filament
+# change, a machine still cooling when the slot began — and none of that
+# scales with the job.
+#
+# Owned by the Settings tab of the admin page: it is the number an
+# operator retunes after a busy week, so it is edited there and written
+# back here, and it takes effect without a restart.
+#
+# `estimate_leeway_percent` is gone. A config that still carries the key
+# is not refused — nothing reads it — and the settings page deletes it
+# the next time it writes this table.
+estimate_leeway_minutes = 30
+
+# Suggested slots are rounded up to a whole number of these, so the
+# schedule reads in familiar blocks rather than in 3 h 07 m.
+round_to_minutes = 15
+
+# Require a sliced .3mf on every new booking while uploading is on.
+# Ignored when files.enabled = false, where there is no file to ask for.
+require_file = true
+
+# Approve every booking as it is made, instead of leaving it pending for
+# an administrator. Off by default: 導入方針 4.2 puts authorisation with
+# this application rather than with the identity provider, and somebody
+# deciding who gets a machine is the point of the queue. Turn it on when
+# the workshop is busy enough that the queue has become paperwork rather
+# than a decision.
+#
+# It skips the queue, not the rule: a booking still cannot overlap one
+# that is already approved, which is the same test an admin applies by
+# hand, and every booking is still audited to whoever made it (5.1).
+#
+# Owned by the settings page — changing it there rewrites this line and
+# takes effect without a restart.
+auto_approve = false
+
+# Let the booker type their own slot length.
+#
+# On by default, which is how this has always behaved: a student who
+# knows their plate will run long should not have to argue with the form.
+#
+# Off means the slot is always the slicer's estimate plus the leeway
+# above, and only the START time can be chosen — so a machine cannot be
+# held for six hours by a twenty-minute print. The server derives the
+# length itself then and ignores whatever the browser sent, because a
+# disabled input is a courtesy to the person, not a control over the
+# request.
+#
+# Also owned by the settings page.
+allow_custom_duration = true
+
+# How many other people a booking may be shared with.
+#
+# Sharing gives somebody the printer controls for the length of the slot —
+# lights, pause, stop, filament, the machine's own dialog — without giving
+# them the owner's files: uploads stay the uploader's, under the
+# uploader's quota (導入方針 7.1). A member is named by e-mail address,
+# and the Entra object id behind that address is recorded on their next
+# sign-in, exactly as `auth.admins` works.
+#
+# It is bounded because a slot shared with the whole year group is not a
+# shared slot, it is an open one. The owner is not counted, and
+# administrators are unaffected either way.
+max_members = 8
+
+# What a plate may be printed in. The booking dialog offers exactly this
+# list (KUAS_3D_Printer_Requirements 1.1), and the server checks what
+# comes back against it — so a material is never free text, and "PLA",
+# "pla" and "PLA " do not become three materials by the end of term.
+#
+# Matched case-insensitively; the stored value is this file's spelling.
+# Also owned by the Settings tab, so a new spool of ASA is not an SSH
+# session. It may not be empty: the booking form asks for a material,
+# and with none on offer that is a locked door rather than a smaller
+# rule.
+materials = [
+    "PLA",
+    "PLA-CF",
+    "PETG",
+    "ABS",
+    "ASA",
+    "TPU",
+    "PC",
+    "PA-CF",
+    "PVA",
+    "Other",
+]
+
+# TWO AUTOMATIC RELEASES, each its own switch with its own number.
+#
+# They answer two different questions and used to be one setting — a
+# single number with a tick-box under it forcing both to the same value
+# — so a workshop wanting a short no-show timer and a long attended one
+# could not say so. Both are off by default: each takes a booking away
+# from somebody, so each is switched on deliberately. Both are owned by
+# the Settings tab and effective without a restart.
+#
+# `auto_cancel_idle_minutes` / `auto_cancel_idle_after_checkin` are the
+# old spelling. A file that still carries them is read once and folded
+# into these four (a positive number switches the unused rule on at that
+# number, and the attended rule on at the same number if the tick-box
+# was set); the next save from the Settings tab drops them.
+#
+# --- 1. GIVE AN UNUSED BOOKING BACK ----------------------------------
+#
+# An approved slot NOBODY HAS CHECKED INTO whose machine has not printed
+# for this long is released. The case it exists for is a slot booked and
+# not turned up for: on a nine-machine fleet that holds a printer for its
+# whole window while somebody stands next to it unable to book one.
+#
+# The booking becomes `released` — a status of its own rather than
+# `cancelled` or `voided`, because neither the booker nor an
+# administrator did anything and the log should be able to say so. The
+# machine was never switched on (check-in is what does that), so nothing
+# is stopped and nothing is powered down.
+#
+# Two limits worth knowing about. A printer with **no telemetry** still
+# counts as idle — an unreachable machine is not printing anybody's job —
+# while `online` decides only what counts as *printing*. And the clock
+# starts at the later of the slot beginning, the last change in what the
+# machine reports, the server's own start, and `idle_clock_at` — so a
+# restart cannot release a fleet's worth of bookings in its first minute.
+auto_release_unused = false
+auto_release_unused_minutes = 30
+
+# --- 2. CLOSE AN IDLE BOOKING SOMEBODY DID CHECK INTO ----------------
+#
+# The same clock, on the other half of the fleet: somebody scanned the
+# label, the machine has done nothing for this long, and the slot goes
+# back on the schedule. On, the rule is about the MACHINE — an hour of
+# nothing is an hour somebody else could have had. Off, it is about
+# TURNING UP: once somebody has checked in the slot is theirs until it
+# ends, idle or not, which suits a workshop where a booking is genuinely
+# used for slicing and setting up between prints.
+#
+# Every sign of life on the booking resets the clock, so what this really
+# catches is somebody who checked in and then went home.
+#
+# The booking becomes `completed`, NOT `released`: that slot was used.
+# No completion report is written with it, so the card keeps asking for
+# one and the report stays fileable until it is filed. The machine is
+# handed back the same way the end of a slot hands it back — switched off
+# once it has cooled.
+auto_release_idle = false
+auto_release_idle_minutes = 60
+
+
+# `checkin_lead_minutes` is gone. Check-in used to be allowed a quarter
+# of an hour early, on the reasoning that a student who walks over at
+# 13:58 for a 14:00 booking has done nothing wrong. It stopped being
+# allowable when check-in started switching the machine's mains power on
+# (1.2): a printer powered up before its slot homes itself under
+# whatever the previous booking left on the plate. Check-in, completion
+# and fault reports now all open exactly when the slot does. A config
+# that still carries the key is fine — nothing reads it, and it is
+# deleted the next time the settings page writes this table.
+
+# Largest photograph of a finished print (1.3), in megabytes. A phone
+# camera JPEG is 2-5 MB. Photos live in <files.dir>/photos, named by the
+# reservation id, and go when the reservation does.
+photo_max_mb = 10
+
+# Delete reservations whose end_time is older than this. 導入方針 5.1
+# requires a retention period agreed within the faculty — set it here.
+retention_days = 30
+
+# How often the cleanup task runs, in hours.
+cleanup_interval_hours = 24
+
+# Student-ID format enforced in "none" mode, where the booking form still
+# asks for one. Ignored in "header" mode, where identity comes from Entra
+# ID instead and there is nothing for a user to type.
+# Default: 4 digits, 1 uppercase letter, 3 digits (e.g. 2000A000).
+user_id_pattern = '^\d{4}[A-Z]\d{3}$'
+
+
+# ---------------------------------------------------------------------
+# [logging] — access and operation logs
+# ---------------------------------------------------------------------
+# 導入方針 5.1 requires access AND operation logs to be collected and
+# reviewed periodically, and 7.1 requires them to be attributable to a
+# user. Two sinks, both on by default:
+#
+#   * stderr / journald  — one line per HTTP request
+#   * audit_log table    — every state-changing operation, with the
+#                          identity that performed it. Read it with
+#                          deploy/audit-report.sh.
+# ---------------------------------------------------------------------
+[logging]
+# error | warn | info | debug | trace   (env: SCIPLA3D_LOG)
+level = "info"
+
+# Emit request logs as JSON instead of plain text. Useful if the logs
+# are shipped somewhere for review.
+json = false
+
+# Keep audit_log rows this long. Must be >= the retention period the
+# faculty agreed on. 0 = keep forever.
+audit_retention_days = 400
+
+
+
+# ---------------------------------------------------------------------
+# [files] — sending sliced files to the printers
+# ---------------------------------------------------------------------
+#  導入方針 7.1 forbade transferring design data through this system.
+#  The faculty approved an exception in August 2026 so that a student
+#  holding a live reservation can start a print without walking to the
+#  machine with an SD card. `enabled` is the condition it was granted
+#  on: with it false, every upload and print endpoint answers 403 and
+#  the section disappears from the printer controls. It is also on the
+#  admin page (Printers tab), which writes it back to this file.
+#
+#  A file goes: browser -> spool on this machine -> the printer's SD
+#  card over FTPS -> a `project_file` command over MQTT. The spool is
+#  what makes a repeat print instant, and it is design data at rest, so
+#  it is quota'd per person and aged out.
+[files]
+enabled = false
+
+# Where uploaded files are kept. Relative paths resolve against this
+# file's directory. The service user must be able to write it:
+#   sudo install -d -o scipla3d -g scipla3d -m 0750 /var/lib/scipla3d/files
+dir = "/var/lib/scipla3d/files"
+
+# Largest single upload. A sliced plate is typically 5-50 MB.
+max_size_mb = 200
+
+# Total one person may keep here. 0 = no limit, which is not advisable
+# on a Pi's SD card.
+per_user_quota_mb = 1024
+
+# Delete an uploaded file this many days after it was last printed —
+# not after it was uploaded, so something used every week survives.
+# 0 = keep forever, which 導入方針 5.1 asks against.
+#
+# The printers' SD cards follow this without a second setting. The
+# spool ledger is the authority: once a row goes, the copy in
+# `printer_dir` on the card is an orphan, and the next sweep removes
+# it. Deleting a file from the site therefore clears it off the
+# machines too, which it never used to.
+retention_days = 30
+
+# How the printer is told to find a file already on its card.
+#
+# Leave this unset. Each family then gets the form it was measured to
+# accept, and they are not the same: with the file in a subdirectory a
+# P1S starts the job from "file:///sdcard/..." and rejects "ftp://..."
+# with 0500_4003, while a P2S does the exact reverse and rejects
+# "file:///sdcard/..." with 0500_4002. ("file:///mnt/sdcard/", which
+# this template used to suggest, fails on both.) At the card root the
+# difference does not show, which is why it only appeared when uploads
+# moved into `printer_dir`.
+#
+# Setting it here overrides every family at once, which is the escape
+# hatch if a firmware update changes the rules again — a whole-fleet
+# correction without a rebuild.
+# print_url_prefix = "ftp://"
+
+# The one directory on each SD card this system owns. Everything it
+# uploads goes here, is listed from here, and is swept from here — so
+# the card's root stays whatever a person put there by hand, and the
+# managed files are separable from them at a glance. It is created on
+# the card automatically. The firmware prints from a subdirectory
+# without complaint; this was verified on the hardware, not assumed.
+#
+# Empty restores the old behaviour of using the card root, which is
+# where Bambu Studio puts LAN uploads. Note that the card sweeper does
+# nothing at all when this is empty: it will not take responsibility
+# for deleting files it did not put there.
+printer_dir = "scipla-system"
+
+# ---------------------------------------------------------------------
+# [camera] — the chamber cameras
+# ---------------------------------------------------------------------
+#  A live view of a printer's chamber, shown in the browser when that
+#  printer is selected.
+#
+#  Nothing is recorded and nothing is stored. A printer's camera is read
+#  only while somebody has it open on screen; when the last viewer looks
+#  away the link to that machine is dropped, so an unattended dashboard
+#  is not quietly streaming nine cameras across the printer Wi-Fi.
+#
+#  How the picture is obtained depends on the model, and neither method
+#  is something a browser can open by itself:
+#    P1 / P2 / A1  the chamber-image port (TCP 6000, TLS, JPEG frames).
+#                  Read directly by the control server; nothing to install.
+#    X1 / H2       RTSP over TLS (port 322, H.264), repackaged into
+#                  fragmented MP4 by ffmpeg WITHOUT re-encoding, and
+#                  played by a <video> element. That costs 1.8% of a
+#                  core; re-encoding the same stream to MJPEG costs 40%,
+#                  because the Pi 5 has no hardware encoder. A browser
+#                  with no Media Source Extensions (iOS Safari before
+#                  17.1) falls back to the re-encoded MJPEG on its own.
+#                  If ffmpeg is not installed at all these machines
+#                  report no camera and the UI keeps offering their
+#                  RTSP address to paste into VLC:
+#                      sudo apt install ffmpeg
+# ---------------------------------------------------------------------
+[camera]
+# Master switch. False and every camera endpoint answers 403 and the
+# panel disappears from the page — a camera points at a room, not only
+# at a plate, so it can be turned off without touching anything else.
+enabled = true
+
+# How long to keep a printer's camera open after the last viewer leaves.
+# A page reload deselects and reselects within a second and a reconnect
+# costs a TLS handshake; a few seconds of grace avoids paying it twice.
+# 0 disconnects immediately. Anything above 300 is refused at startup.
+linger_seconds = 10
+
+# ---------------------------------------------------------------------
+# [[printers]] — one block per machine
+# ---------------------------------------------------------------------
+#  The fleet in the browser is built from this list, so adding a
+#  printer here is all it takes to make it appear in the UI. There is
+#  nothing to edit in the HTML.
+#
+#  id           Unique identifier, used in URLs and the database.
+#  model        Which machine this is. One of exactly:
+#                 X1C, X1E, P1P, P1S, P2S, A1, A1 mini, H2D
+#               — the list lives in back/src/bambu.rs (MODELS), the
+#               admin editor offers it as a dropdown, and anything else
+#               is refused at startup rather than quietly misidentified.
+#               May be omitted entirely, in which case the serial prefix
+#               decides on its own: 00M/00W = X1, 01P/01S = P1,
+#               22E = P2, 030/039 = A1, 094 = H2. The prefix is checked
+#               first and wins, because it cannot be got wrong. What
+#               this field decides is what the printer is assumed able
+#               to do — a work light, a real chamber sensor, an
+#               auxiliary fan, the AI camera, which camera protocol.
+#  label        Optional. Short name shown wherever the fleet is listed
+#               — the week strip's machine column, the booking dialog,
+#               every printer dropdown. Defaults to the digits in `id`
+#               prefixed with P, so printer-03 -> "P3".
+#  ip           Printer address on the Pi's private printer Wi-Fi.
+#  serial       Printer serial. Bambu Studio: Device -> printer name,
+#               or the sticker on the back of the machine.
+#  access_code  LAN-mode access code. On the printer's screen:
+#               Settings -> Network -> LAN Only Mode.
+#
+#  LAN-only mode must be enabled on each printer, otherwise the local
+#  MQTT endpoint (port 8883) refuses the connection. On firmware with
+#  Bambu's Authorization Control System (X1 from 01.08.03, P1 from
+#  01.09) Developer Mode must be enabled next to it, or the printer
+#  reports telemetry happily and refuses every command with
+#  0500_0500_0001_0007.
+# ---------------------------------------------------------------------
+[[printers]]
+id = "printer-01"
+model = "P1S"
+ip = "FILL_ME_IN"
+serial = "FILL_ME_IN"
+access_code = "FILL_ME_IN"
+
+[[printers]]
+id = "printer-02"
+model = "P1S"
+ip = "FILL_ME_IN"
+serial = "FILL_ME_IN"
+access_code = "FILL_ME_IN"
+
+# [[printers]]
+# id = "printer-03"
+# model = "X1C"
+# ip = "FILL_ME_IN"
+# serial = "FILL_ME_IN"
+# access_code = "FILL_ME_IN"
+
+# [[printers]]
+# id = "printer-04"
+# model = "P1P"
+# ip = "FILL_ME_IN"
+# serial = "FILL_ME_IN"
+# access_code = "FILL_ME_IN"
+
+# =====================================================================
+# [tapo] — TP-Link Tapo P110M smart plugs (mains power to the printers)
+# =====================================================================
+#
+# These switch a printer's power on and off. Only an administrator can
+# switch one from the site; reading a plug's state is open to any
+# signed-in user, like telemetry.
+#
+# **`printer` is what puts the switch on the page.** A plug that names a
+# machine is drawn as a Mains power toggle inside that printer's own
+# control panel, beside its lights — the reader should not have to know
+# that a different vendor and a different protocol are behind it. A plug
+# that names nothing has nowhere to go and appears on the admin
+# Settings tab instead. Two plugs may not claim the same printer, and a
+# plug naming a printer that does not exist refuses to start.
+#
+# **The power-off interlock has no override, and fails closed.**
+# `power_off_block` in back/src/routes/plugs.rs refuses to cut power to a
+# machine that is printing, that is receiving a file, whose nozzle is
+# still above 50 °C, or that is **not connected** — because then none of
+# the first three can be checked, and being unable to check is not the
+# same as the conditions being met. The temperature one matters most:
+# pulling mains stops the hotend fan and the filament in the heatbreak
+# cooks into a plug that has to be drilled out.
+#
+# There is deliberately no `force`. Three of those refusals are final:
+# printing, transferring and a hot nozzle are hazards the machine itself
+# is reporting, and no assertion by anybody makes cutting mains sensible.
+# "Not connected" is different — it is the absence of information, and
+# the absence is ours — so that one alone takes
+# `acknowledge = "unverifiable"` on the request, which the browser sends
+# only after a tick-box saying the operator has looked at the machine
+# themselves. Scoped by name, so it can never wave through a hazard, and
+# recorded in the audit row.
+#
+# Powering *on* is not gated here: the machine cannot be asked whether
+# that is safe while it has no power, so the browser asks the person
+# instead — a Bambu homes as it starts, and only somebody in the room
+# knows whether the plate is clear.
+#
+# The plugs speak TP-Link's KLAP over plain HTTP (see back/src/tapo.rs).
+# For that to answer, on the TP-Link account below:
+#   * third-party compatibility must be ON, and
+#   * two-factor authentication must be OFF.
+# On 1.4.x firmware the plug otherwise speaks the newer "TPAP" transport,
+# which nothing here implements. See docs/NETWORK.md.
+#
+# Provisioning: bind each plug to the account over the Tapo app on an
+# internet Wi-Fi (it binds through the cloud once), set its power-on
+# default to OFF and auto-firmware-update OFF, then move it onto
+# `<printer SSID>`. The app has no Wi-Fi-change control on this
+# firmware — retarget it over the local link instead:
+#   kasa --host <ip> --username <e> --password <p> \
+#        wifi join <printer SSID> --password <PSK> --keytype wpa2_psk
+# Pin each plug's address with a dhcp-host line in
+# deploy/printer-net/dnsmasq-printers.conf.
+
+[tapo]
+# enabled = false turns the whole feature off; the section then does
+# nothing however many plugs are listed. Defaults to true.
+enabled = true
+email = "FILL_ME_IN"
+password = "FILL_ME_IN"
+# How often each plug is read, in seconds. Floored at 5.
+poll_seconds = 15
+
+# One block per plug. `id` is used in URLs and the audit log; `name` is
+# what a person sees; `printer` names the machine this plug powers,
+# which is both where the toggle is drawn and what the power-off
+# interlock reads. `mac` is documentation only — the address is pinned
+# by the DHCP reservation.
+# [[tapo.plugs]]
+# id = "plug-01"
+# name = "Bench A — printer-01"
+# printer = "printer-01"
+# ip = "192.168.10.109"
+# mac = "AC:A7:F1:E4:BC:0A"
+
+# ---------------------------------------------------------------------
+# Notifications
+# ---------------------------------------------------------------------
+#
+# E-mail, over HTTPS, through Amazon SES.
+#
+# **Why not SMTP.** The Information Center does not permit outbound SMTP
+# from the campus network and will not lend the university's mail server
+# to this; an internal relay was quoted at over a million yen and no
+# earlier than next term. None of that is needed. SES takes a signed
+# HTTPS request on port 443 — the same egress the Pi already uses to
+# fetch Microsoft's signing keys — so this needs a credential here and no
+# new hole in anybody's firewall. `notify.rs` signs the request itself
+# (SigV4); there is no AWS SDK in the tree.
+#
+# **The sender is not free-form.** The IAM credential below is allowed
+# `ses:SendEmail` and nothing else, conditioned on `ses:FromAddress`. A
+# `from_address` that does not match that condition is not a
+# badly-addressed e-mail, it is an `AccessDenied` from SES and a row that
+# never sends. Change one and change the other.
+
+[notifications]
+# The master switch, and treat it as one. Off means nothing is sent
+# *and* nothing is queued — so turning it on does not deliver a term's
+# worth of stale mail at once. Flipped from the Settings tab of the
+# admin page and written back here; effective without a restart.
+enabled = false
+
+# Who it comes from. Must be an address SES holds a verified identity
+# for (the domain being verified is enough) and must match the
+# ses:FromAddress condition on the credential below.
+from_address = "noreply@example.org"
+from_name = "Scipla3D"
+
+# Where a reply goes, since the above is a no-reply. Whoever staffs the
+# workshop. Empty for none.
+reply_to = ""
+
+# The SES region — where the *identity* is verified, which has nothing
+# to do with where the Pi is.
+aws_region = "ap-northeast-3"
+
+# An IAM user allowed ses:SendEmail and nothing else. Never a root key,
+# and never one with wider rights: this file sits on a machine in a
+# workshop.
+aws_access_key_id = "FILL_ME_IN"
+aws_secret_access_key = "FILL_ME_IN"
+
+# Leave empty. SES then applies the identity's *default* configuration
+# set, which is how the live account is arranged and is the better
+# shape: bounce and complaint tracking is then enforced by SES rather
+# than by whatever this client remembered to ask for, and a sender
+# cannot opt out of being measured.
+configuration_set = ""
+
+# How often the outbox is drained, and how many times one message is
+# retried before it is abandoned. The backoff is exponential and the
+# default reaches roughly a day.
+send_interval_seconds = 30
+max_attempts = 8
+
+# Delete sent and abandoned notifications after this many days. They are
+# a record of what somebody was told, and 導入方針 5.1 asks for a defined
+# retention period on it. Unsent rows are never pruned whatever their
+# age. 0 keeps everything.
+retention_days = 90
+
+# While `enabled` is false (AWS sending not approved), a student's booking
+# is only made when they press a button that opens a pre-written e-mail
+# to this address in their own mail app. The site can see the press, not
+# the send. Empty turns that step off too.
+workshop_address = "workshop@example.ac.jp"

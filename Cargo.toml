@@ -1,0 +1,85 @@
+[package]
+name = "scipla3d"
+version = "0.2.0"
+edition = "2021"
+description = "Scipla3D fleet control server for Bambu Lab 3D printers"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+# --- web ---
+axum = { version = "0.8", features = ["ws", "macros", "multipart"] }
+tower-http = { version = "0.6", features = ["fs", "trace"] }
+tokio = { version = "1", features = ["full"] }
+
+# --- serialisation ---
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+# Round-trips the config file when the admin UI edits it, so hand-written
+# comments and formatting survive a save.
+toml_edit = "0.22"
+
+# --- database ---
+sqlx = { version = "0.8", default-features = false, features = [
+    "postgres", "runtime-tokio-rustls", "chrono", "uuid", "json", "macros", "migrate",
+] }
+
+# --- printers (MQTT over TLS, and FTPS for sending files) ---
+rumqttc = "0.25"
+rustls = { version = "0.23", features = ["ring"] }
+rustls-pki-types = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+
+# --- uploaded files ---
+# A 3MF is a zip; `zip` reads the sliced plates out of one. Deflate is
+# the only compression a slicer emits.
+zip = { version = "2", default-features = false, features = ["deflate"] }
+# De-duplicates re-uploads and gives the audit log something to name a
+# file by that is not its name.
+sha2 = "0.10"
+
+# --- Tapo smart plugs (KLAP over plain HTTP) ---
+# The P110M speaks TP-Link's KLAP: a SHA/AES handshake over port 80, no
+# TLS at all, so this needs no HTTP client beyond the blocking `ureq`
+# already in the tree (called from spawn_blocking, as the JWKS fetch is).
+# The session cipher is AES-128-CBC keyed by SHA-256 over the two
+# handshake seeds and sha256(sha1(email)+sha1(password)); sha2 above
+# supplies the SHA-256, these the SHA-1 and the block cipher. The `tapo`
+# crate would do this in less code (and is rustls/pure-Rust, no openssl);
+# it was passed over for its pre-1.0 API churn against a frozen protocol
+# and its ~290-crate tree, not for openssl. See the note in tapo.rs.
+sha1 = "0.10"
+# --- Amazon SES request signing (notifications) ---
+# AWS Signature Version 4 is HMAC-SHA256 four times over; `sha2` above
+# supplies the hash and this the HMAC. The alternative, `aws-sdk-sesv2`,
+# is ~150 crates for one signed POST to one endpoint, on a machine where
+# every deploy compiles on the Pi itself. See the note in notify.rs.
+hmac = "0.12"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+rand = "0.8"
+
+# --- logging ---
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# --- misc ---
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+regex = "1"
+futures = "0.3"
+anyhow = "1"
+
+# --- Entra ID token validation: the identity, in auth.mode = "proxy" ---
+# Verifies the id_token the auth proxy forwards, so identity comes from a
+# Microsoft-signed token rather than a header. jsonwebtoken does RS256
+# against the tenant's JWKS; ureq fetches that key set (blocking, called
+# from spawn_blocking — it happens rarely). Both pin rustls+ring to match
+# the rest of the tree and keep the aarch64 build off aws-lc/openssl.
+jsonwebtoken = "9"
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

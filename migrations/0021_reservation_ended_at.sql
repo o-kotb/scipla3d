@@ -1,0 +1,33 @@
+-- `ended_at` — when a booking actually stopped holding the machine.
+--
+-- Six statuses end a booking and four of them can end it *early*:
+-- cancelled (its owner), voided (an administrator), released (the idle
+-- sweep) and completed (the booker saying they are finished). Until now
+-- the row kept only its scheduled `end_time`, and the week strip drew
+-- nothing at all for a closed booking — WEEK_STATUSES was approved and
+-- pending, on the reasoning that a cancelled slot is a machine that is
+-- *free* and drawing it would say the opposite of what happened.
+--
+-- That is right about the part of the slot nobody used and wrong about
+-- the part somebody did. A booking cancelled at 15:40 out of a 14:00 to
+-- 18:00 slot held that machine for an hour and forty minutes, and a
+-- schedule that shows an empty afternoon there cannot answer "who was on
+-- #4 when this happened". So the bar is now drawn to `ended_at` instead
+-- of vanishing: the time that was used stays on the calendar, and the
+-- time that was given back is free.
+--
+-- Stamped as `LEAST(end_time, GREATEST(start_time, NOW()))`, so it is
+-- never outside the slot it belongs to. A booking ended before it began
+-- — voided the day before, denied, cancelled in advance — therefore
+-- stamps `start_time`, draws as nothing, and reads exactly as it did.
+-- A booking that simply ran out is not "ended early" and keeps NULL.
+--
+-- **It is also the lock on editing.** An administrator can move a
+-- booking's `start_time` and `end_time`; a booking that has already
+-- ended has an actual end that those times would then contradict, so
+-- the presence of this column's value is what refuses the edit. Setting
+-- the booking back to `approved` (or `denied`) clears it — and the
+-- approval re-runs the overlap check, because the tail this column gave
+-- back may since have been booked by somebody else.
+ALTER TABLE reservations
+    ADD COLUMN IF NOT EXISTS ended_at TIMESTAMPTZ;
